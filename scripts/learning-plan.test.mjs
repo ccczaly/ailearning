@@ -48,6 +48,45 @@ test('时段不足不向未设置日期排课，校验星期、重复日期和�
   assert.equal(validSchedule([{ ...day, slots: [] }]), true);
 });
 
- test('全部课程包含所有模块且不重复', () => {
-  assert.deepEqual(moduleOrder({ goal: 'all', level: 'beginner' }), ['engineering-basics', 'llm-basics', 'llm-app-dev', 'agents', 'rag']);
+test('全部课程按教学顺序覆盖已发布模块，工程基础只排一次，新课自动加入', () => {
+  const route = ['engineering-basics', 'llm-basics', 'llm-app-dev', 'agents', 'rag', 'mcp', 'multimodal', 'app-engineering', 'deployment'];
+  const all = { goal: 'all', level: 'beginner' };
+  assert.deepEqual(moduleOrder(all), route);
+  assert.deepEqual(moduleOrder(all, ['new-course', ...route.toReversed(), 'agents', '']), [...route, 'new-course']);
+  assert.deepEqual(moduleOrder({ ...all, level: 'familiar' }, route), ['llm-basics', 'engineering-basics', ...route.slice(2)]);
+  assert.deepEqual(moduleOrder(all, ['deployment', 'rag', 'agents']), ['agents', 'rag', 'deployment']);
+  assert.deepEqual(moduleOrder(all, []), []);
+});
+
+test('调整时已完成时段保留原位，拆分后的剩余部分只占用空闲时间', () => {
+  const days = [
+    { date: '2026-11-09', weekday: 1, slots: [{ startTime: '09:10', endTime: '09:30' }] },
+    { date: '2026-11-10', weekday: 2, slots: [{ startTime: '14:00', endTime: '14:20' }] },
+  ];
+  const done = { ...lesson, id: 2, minutes: 20, completed: true };
+  const previous = {
+    preferences: { ...preferences, schedule: days },
+    tasks: [
+      { ...done, date: days[0].date, startMinute: 550, endMinute: 570, duration: 20, part: 1, parts: 1 },
+      { ...lesson, date: days[1].date, startMinute: 840, endMinute: 860, duration: 20, part: 1, parts: 1, blockId: 'manual' },
+    ],
+  };
+  const schedule = [{ ...days[0], slots: [{ startTime: '09:00', endTime: '10:15' }] }, days[1]];
+  const result = schedulePlan([done, lesson], { ...preferences, schedule }, days[0].date, previous);
+  assert.deepEqual(result.map(t => [t.id, t.startMinute, t.endMinute]), [[1, 540, 550], [2, 550, 570], [1, 570, 615], [1, 840, 860]]);
+  assert.deepEqual(result[1], previous.tasks[0]);
+  assert.equal(result[3].blockId, 'manual');
+  assert.deepEqual(result.filter(t => t.id === 1).map(t => [t.part, t.parts]), [[1, 3], [2, 3], [3, 3]]);
+  assert.equal(previous.tasks[1].parts, 1);
+});
+
+test('重新创建或改变路线时不继承旧计划的拖动与拆分', () => {
+  const schedule = [{ date: '2026-11-09', weekday: 1, slots: [{ startTime: '09:00', endTime: '10:15' }] }];
+  const previous = { preferences: { ...preferences, schedule }, tasks: [
+    { ...lesson, date: schedule[0].date, startMinute: 800, endMinute: 875, duration: 75, part: 1, parts: 1, blockId: 'manual' },
+  ] };
+  const fresh = schedulePlan([lesson], { ...preferences, schedule }, schedule[0].date);
+  assert.equal(fresh[0].startMinute, 540);
+  assert.deepEqual(schedulePlan([lesson], { ...preferences, schedule, goal: 'all' }, schedule[0].date, previous), fresh);
+  assert.deepEqual(schedulePlan([lesson], { ...preferences, schedule, level: 'familiar' }, schedule[0].date, previous), fresh);
 });

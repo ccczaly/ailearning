@@ -20,7 +20,7 @@ public class AiController {
         this.ai = ai;
     }
 
-    public record ChatRequest(String message, Long sectionId, Long conversationId, AiPlanController.Preferences planContext) {
+    public record ChatRequest(String message, Long sectionId, Long conversationId, Long previewConversationId) {
         public ChatRequest(String message, Long sectionId, Long conversationId) { this(message, sectionId, conversationId, null); }
     }
 

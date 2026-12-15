@@ -44,15 +44,15 @@ onMounted(load);
     <h3>本节测验</h3>
     <p>3 道单选题，答对至少 2 道即通过。每次提交都会保存，可回看答案与解析。</p>
     <p v-if="loading" role="status">正在加载测验…</p>
-    <div v-if="error" role="alert">{{ error }} <button :disabled="loading || submitting" @click="load">重新加载</button></div>
+    <div v-if="error" role="alert">{{ error }} <button type="button" class="app-button app-button--secondary app-button--compact" :disabled="loading || submitting" @click="load">重新加载</button></div>
     <template v-if="quiz && !loading">
-      <button v-if="!started" class="quiz-button" @click="start">{{ history.length ? '重新测验' : '开始本节测验' }}</button>
+      <button v-if="!started" type="button" class="app-button app-button--compact" @click="start">{{ history.length ? '重新测验' : '开始本节测验' }}</button>
       <form v-if="started" @submit.prevent="submit">
         <fieldset v-for="(question, index) in quiz.questions" :key="question.id" :disabled="submitting">
           <legend>{{ index + 1 }}. {{ question.text }}</legend>
           <label v-for="(option, optionIndex) in question.options" :key="optionIndex"><input v-model="answers[question.id]" type="radio" :name="question.id" :value="optionIndex">{{ option }}</label>
         </fieldset>
-        <button class="quiz-button" :disabled="!ready || submitting">{{ submitting ? '正在提交…' : '提交答案' }}</button>
+        <button class="app-button app-button--compact" type="submit" :disabled="!ready || submitting">{{ submitting ? '正在提交…' : '提交答案' }}</button>
       </form>
       <div v-if="result" class="quiz-result" role="status"><strong>{{ result.passed ? '测验通过' : '暂未通过，可回看正文后重试' }} · {{ result.score }} / {{ result.total }}</strong></div>
       <details v-for="attempt in history" :key="attempt.id" :open="result?.id === attempt.id">
@@ -64,16 +64,14 @@ onMounted(load);
 </template>
 
 <style scoped>
-.lesson-quiz { margin-top: 28px; padding: 22px; background: #f0f5ff; border: 1px solid #dce6fb; border-radius: 16px; font-size: 14px; line-height: 1.7; }
-h3 { margin: 0 0 8px; color: #294777; }
-fieldset { margin: 16px 0; padding: 16px; border: 1px solid #d5e0f2; border-radius: 12px; }
+.lesson-quiz { margin-top: 28px; padding: clamp(14px, 4vw, 22px); background: var(--app-surface); border: 1px solid var(--app-line); border-radius: 16px; font-size: 14px; line-height: 1.7; color: var(--app-text); overflow-wrap: anywhere; }
+h3 { margin: 0 0 8px; }
+fieldset { margin: 16px 0; min-width: 0; padding: 16px; border: 1px solid var(--app-line); border-radius: 12px; }
 legend { font-weight: 600; }
 label { display: flex; align-items: baseline; gap: 10px; padding: 7px 0; cursor: pointer; }
-.quiz-button { padding: 10px 16px; background: #386cff; color: white; border-radius: 10px; }
-button:disabled { opacity: .5; cursor: default; }
 .quiz-result { margin: 18px 0; }
 details { margin-top: 12px; padding: 12px; background: white; border-radius: 10px; }
-summary { cursor: pointer; color: #46628e; }
+summary { cursor: pointer; color: var(--app-primary-hover); }
 .quiz-review { padding: 14px 0; border-bottom: 1px solid #edf1f7; }
 .quiz-review p { margin: 5px 0; }
 </style>

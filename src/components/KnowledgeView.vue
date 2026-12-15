@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api, ApiError } from '../api';
 import { auth } from '../auth';
@@ -7,7 +7,6 @@ import { rememberReadingSection, restoreReadingSection } from '../reading-positi
 import { renderLessonMarkdown } from '../markdown';
 import ReadingIcon from './ReadingIcon.vue';
 import HistoricalLesson from './HistoricalLesson.vue';
-import AiTutor from './AiTutor.vue';
 import LessonQuiz from './LessonQuiz.vue';
 import { courseCatalog } from '../data/course-catalog';
 
@@ -16,14 +15,31 @@ type Point = { title: string; summary: string; learningObjectives: string; estim
 type Progress = { total: number; completed: number; lastSectionId: number | null; sections: { sectionId: number; status: string }[] };
 const progress = ref<Progress>();
 const progressError = ref('');
+const failedWrite = ref<{ id: number; completed?: boolean }>();
+const savingProgress = ref(false);
+const retryingProgress = ref(false);
 const showQuiz = ref(false);
 const hasQuiz = computed(() => Boolean(selected.value?.hasQuiz));
 async function refreshProgress() {
   const current = requestId;
   try {
     const value = await api<Progress>(`/learning/progress/${encodeURIComponent(String(route.params.slug))}`);
-    if (current === requestId) { progress.value = value; progressError.value = ''; }
-  } catch { if (current === requestId) progressError.value = '学习进度读取失败，请重试。'; }
+    if (current === requestId) {
+      progress.value = value;
+      if (!failedWrite.value) progressError.value = '';
+    }
+  } catch {
+    if (current === requestId && !failedWrite.value) progressError.value = '学习进度读取失败，请重试。';
+  }
+}
+async function retryProgress() {
+  if (retryingProgress.value || savingProgress.value) return;
+  retryingProgress.value = true;
+  const failed = failedWrite.value;
+  try {
+    if (failed) await saveProgress(failed.id, failed.completed);
+    else await refreshProgress();
+  } finally { retryingProgress.value = false; }
 }
 const completedIds = computed(() => new Set(progress.value?.sections.filter(s => s.status === 'COMPLETED').map(s => s.sectionId)));
 const startedIds = computed(() => new Set(progress.value?.sections.map(s => s.sectionId)));
@@ -33,18 +49,34 @@ let progressWrites = Promise.resolve();
 function saveProgress(id: number, completed?: boolean): Promise<boolean> {
   const slug = String(route.params.slug);
   const current = requestId;
+  const userId = auth.user?.id;
   let succeeded = false;
+  savingProgress.value = true;
   const task = progressWrites.then(async () => {
+    if (current !== requestId || !userId || userId !== auth.user?.id) return;
     try {
       const result = await api<Progress>(`/learning/progress/${encodeURIComponent(slug)}/sections/${id}`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(completed === undefined ? {} : { completed }),
       });
       succeeded = true;
-      if (current === requestId) { progress.value = result; progressError.value = ''; }
-    } catch { if (current === requestId) progressError.value = '学习进度保存失败，请重试。'; }
+      if (current !== requestId) return;
+      progress.value = result;
+      if (!failedWrite.value?.completed || (failedWrite.value.id === id && completed)) {
+        failedWrite.value = undefined;
+        progressError.value = '';
+      }
+    } catch {
+      if (current !== requestId || (failedWrite.value?.completed && completed === undefined)) return;
+      failedWrite.value = { id, completed };
+      const lesson = lessons.value.find(item => item.id === id);
+      progressError.value = completed && lesson ? `「${lesson.title}」已读状态保存失败，请重试。` : '学习进度保存失败，请重试。';
+    }
   });
   progressWrites = task;
-  return task.then(() => succeeded);
+  return task.then(() => {
+    if (progressWrites === task) savingProgress.value = false;
+    return succeeded;
+  });
 }
 const route = useRoute();
 const router = useRouter();
@@ -53,9 +85,14 @@ const selectedId = ref<number>();
 const loading = ref(false);
 const error = ref('');
 const article = ref<HTMLElement>();
-const tutor = ref<InstanceType<typeof AiTutor>>();
 let requestId = 0;
 const selected = computed(() => point.value?.sections.find(s => s.id === selectedId.value));
+const tutorContext = computed(() => ({
+  sectionId: selected.value?.id,
+  sectionTitle: selected.value?.title,
+  contextReady: Boolean(selected.value) && !loading.value,
+}));
+defineExpose({ tutorContext });
 const lessons = computed(() => point.value?.sections.filter(s => s.nodeType === 'LESSON') ?? []);
 const position = computed(() => lessons.value.findIndex(s => s.id === selectedId.value));
 const lessonHtml = computed(() => renderLessonMarkdown(selected.value?.contentMarkdown ?? ''));
@@ -97,7 +134,9 @@ const outline = computed(() => {
   });
 });
 function restoreSelection() {
-  selectedId.value = restoreReadingSection(auth.user?.id, String(route.params.slug), lessons.value, route.query.section ?? (progress.value?.lastSectionId ? String(progress.value.lastSectionId) : undefined));
+  const id = restoreReadingSection(auth.user?.id, String(route.params.slug), lessons.value, route.query.section ?? (progress.value?.lastSectionId ? String(progress.value.lastSectionId) : undefined));
+  if (selectedId.value === id) return;
+  selectedId.value = id;
   if (selectedId.value !== undefined) {
     rememberReadingSection(auth.user?.id, String(route.params.slug), selectedId.value);
     void saveProgress(selectedId.value);
@@ -107,23 +146,17 @@ function restoreSelection() {
 function select(id: number) {
   if (!lessons.value.some(lesson => lesson.id === id)) return;
   if (selectedId.value === id) return;
-  selectedId.value = id;
-  void saveProgress(id);
-  rememberReadingSection(auth.user?.id, String(route.params.slug), id);
-  if (article.value) article.value.scrollTop = 0;
+  // The route watcher owns both selection and the single visit write.
   void router.replace({ query: { ...route.query, section: String(id) } });
 }
 async function load() {
   const current = ++requestId;
   loading.value = true; error.value = ''; point.value = undefined; progress.value = undefined; progressError.value = '';
+  selectedId.value = undefined; failedWrite.value = undefined;
   try {
     const data = await api<Point>(`/knowledge/${encodeURIComponent(String(route.params.slug))}`);
     if (current !== requestId) return;
-    try {
-      const saved = await api<Progress>(`/learning/progress/${encodeURIComponent(String(route.params.slug))}`);
-      if (current !== requestId) return;
-      progress.value = saved;
-    } catch { if (current === requestId) progressError.value = '学习进度读取失败，可继续阅读并重试。'; }
+    await refreshProgress();
     if (current !== requestId) return;
     point.value = data;
     restoreSelection();
@@ -132,6 +165,7 @@ async function load() {
     error.value = e instanceof ApiError && e.status === 404 ? '这个知识点暂未发布。' : '内容加载失败，请检查网络后重试。';
   } finally { if (current === requestId) loading.value = false; }
 }
+onBeforeUnmount(() => { requestId++; });
 watch(selectedId, () => { showQuiz.value = false; });
 watch(() => route.params.slug, load, { immediate: true });
 watch(() => route.query.section, () => { if (point.value && !loading.value) restoreSelection(); });
@@ -139,15 +173,9 @@ watch(() => route.query.section, () => { if (point.value && !loading.value) rest
 
 <template>
   <div class="knowledge-page">
-    <header class="reading-header">
-      <RouterLink to="/" class="reading-brand">✦ LearnAI</RouterLink>
-      <div class="reading-breadcrumb"><RouterLink to="/">知识库</RouterLink><span>›</span><span>{{ point?.moduleTitle ?? '知识阅读' }}</span><template v-if="selectedChapter"><span>›</span><span class="breadcrumb-chapter">{{ selectedChapter }}</span></template></div>
-      <button class="reading-tutor" :disabled="!selected || loading" @click="tutor?.open()">✧ 问问小包子</button>
-      <RouterLink to="/" class="reading-return">← 返回知识地图</RouterLink>
-    </header>
     <div v-if="loading" class="reading-state" role="status">正在加载知识内容…</div>
     <div v-else-if="error" class="reading-state" role="alert">
-      <p>{{ error }}</p><button class="reading-action" @click="load">重新加载</button>
+      <p>{{ error }}</p><button class="app-button app-button--secondary app-button--compact" @click="load">重新加载</button>
     </div>
     <div v-else-if="point" class="reading-layout">
       <aside class="reading-sidebar">
@@ -158,7 +186,7 @@ watch(() => route.query.section, () => { if (point.value && !loading.value) rest
           <p class="reading-meta">{{ lessons.length }} 节内容 · 约 {{ point.estimatedMinutes }} 分钟</p></div>
         </div>
         <div v-if="progress" class="course-progress"><span>已完成 {{ progress.completed }} / {{ progress.total }} 节 · {{ percent }}%</span><progress :value="progress.completed" :max="progress.total || 1" aria-label="课程完成进度"></progress></div>
-        <div v-if="progressError" class="progress-error" role="alert">{{ progressError }} <button @click="load">重试</button></div>
+        <div v-if="progressError" class="progress-error" role="alert">{{ progressError }} <button class="app-button app-button--secondary app-button--compact" :disabled="savingProgress || retryingProgress" @click="retryProgress">重试</button></div>
         <nav class="reading-outline" aria-label="知识目录">
           <template v-for="item in outline" :key="item.id">
             <div v-if="item.nodeType === 'DIRECTORY'" class="directory" :class="{ 'current-chapter': item.id === selected?.parentId }" :style="{ marginLeft: `${item.depth * 16}px` }"><span class="timeline-node"></span>{{ item.title }}</div>
@@ -182,18 +210,17 @@ watch(() => route.query.section, () => { if (point.value && !loading.value) rest
             </div>
             <details v-if="hasQuiz" :key="selected.id" class="lesson-check" @toggle="showQuiz = ($event.target as HTMLDetailsElement).open"><summary><span>课后测验</span><small>{{ completedIds.has(selected.id) ? '✓ 已通过 · 再练一次' : '读完后，检验一下理解 →' }}</small></summary><LessonQuiz v-if="showQuiz" :slug="String(route.params.slug)" :section-id="selected.id" @passed="refreshProgress" /></details>
             <footer class="lesson-navigation" :class="{ 'story-navigation': isHistoricalChapter }">
-              <button v-if="route.params.slug === 'agents' && !hasQuiz" class="reading-action" :disabled="completedIds.has(selected.id)" @click="saveProgress(selected.id, true)">{{ completedIds.has(selected.id) ? '✓ 已读' : '标记为已读' }}</button>
+              <button v-if="route.params.slug === 'agents' && !hasQuiz" class="app-button app-button--secondary app-button--compact" :disabled="completedIds.has(selected.id) || savingProgress" @click="saveProgress(selected.id, true)">{{ completedIds.has(selected.id) ? '✓ 已读' : '标记为已读' }}</button>
               <div v-if="isHistoricalChapter && canContinue" class="story-next"><span>下一节</span><strong>{{ lessons[position + 1]?.title }}</strong></div>
               <div v-if="takeaways.length && !isHistoricalChapter" class="lesson-recap"><ReadingIcon name="check"/><div><strong>本节要点回顾</strong><ul><li v-for="title in takeaways" :key="title">{{ title }}</li></ul></div></div>
-              <div class="lesson-actions"><button v-if="position > 0" class="reading-action previous" @click="select(lessons[position - 1]!.id)">← 上一节</button>
-              <button class="reading-action continue" :disabled="!canContinue" @click="select(lessons[position + 1]!.id)">{{ !canContinue ? (position >= lessons.length - 1 ? '已到最后一节' : '下一段历史，尚未展开') : isHistoricalChapter ? '继续阅读 →' : '继续学习 →' }}</button></div>
+              <div class="lesson-actions"><button v-if="position > 0" class="app-button app-button--secondary app-button--compact" @click="select(lessons[position - 1]!.id)">← 上一节</button>
+              <button class="app-button app-button--compact" :disabled="!canContinue" @click="select(lessons[position + 1]!.id)">{{ !canContinue ? (position >= lessons.length - 1 ? '已到最后一节' : '下一段历史，尚未展开') : isHistoricalChapter ? '继续阅读 →' : '继续学习 →' }}</button></div>
             </footer>
           </article>
           <p v-else class="reading-state">知识内容正在准备中。</p>
         </div>
       </main>
     </div>
-    <AiTutor ref="tutor" :section-id="selected?.id" :section-title="selected?.title" :context-ready="Boolean(selected) && !loading" />
   </div>
 </template>
 
@@ -206,19 +233,11 @@ watch(() => route.query.section, () => { if (point.value && !loading.value) rest
 .lesson-check > summary small { color: #92a1b8; font-size: 11px; }
 
 .course-progress { display: grid; gap: 8px; margin-top: 16px; font-size: 12px; color: #5675a2; }
-.course-progress progress { width: 100%; height: 8px; accent-color: #386cff; }
+.course-progress progress { width: 100%; height: 8px; accent-color: var(--app-primary); }
 .lesson-status { margin-left: auto; flex-shrink: 0; color: #399684; font-size: 11px; }
 .progress-error { margin-top: 12px; color: #b04f4f; font-size: 12px; }
-.progress-error button { text-decoration: underline; }
 .lesson-actions { flex-wrap: wrap; }
-.knowledge-page { height: 100%; display: flex; flex-direction: column; background: radial-gradient(at top left, #eef5ff, transparent 60%), #f7faff; color: #102557; }
-.reading-header { display: flex; align-items: center; gap: 36px; padding: 20px 36px; background: white; border-bottom: 1px solid #e5eaf5; }
-.reading-breadcrumb { display: flex; align-items: center; gap: 16px; flex: 1; min-width: 0; color: #7786a6; font-size: 13px; }
-.breadcrumb-chapter { color: #304776; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.reading-return { flex-shrink: 0; padding: 9px 14px; border: 1px solid #dce7ff; border-radius: 12px; background: #edf3ff; color: #35569a; font-size: 13px; }
-.reading-brand { font-size: 23px; font-weight: 750; color: #5977d5; }
-.reading-tutor { flex-shrink: 0; padding: 9px 14px; border: 1px solid #dce7ff; border-radius: 12px; background: #edf3ff; color: #35569a; font-size: 13px; }
-.reading-tutor:disabled { opacity: .45; cursor: default; }
+.knowledge-page { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--app-surface); color: var(--app-text); }
 .reading-layout { flex: 1; min-height: 0; display: grid; grid-template-columns: 345px minmax(0, 1fr); gap: 20px; padding: 12px 24px 20px; }
 .reading-sidebar { overflow: auto; padding: 26px 22px; background: #ffffffa6; border: 1px solid #f0f4fc; border-radius: 24px; }
 .course-overview { display: flex; align-items: center; gap: 14px; padding-bottom: 22px; border-bottom: 1px solid #edf1f9; }
@@ -289,14 +308,9 @@ h2 { font-size: 34px; margin: 14px 0 18px; letter-spacing: -.6px; }
 .lesson-recap ul { list-style: none; padding: 0; margin: 6px 0 0; color: #50658b; line-height: 1.8; }
 .lesson-recap li::before { content: '✓'; margin-right: 8px; }
 .lesson-actions { display: flex; gap: 12px; flex-shrink: 0; }
-.continue { background: #386cff !important; color: white !important; padding: 12px 22px !important; border-radius: 12px !important; }
-.reading-action { padding: 10px 16px; background: #edf2ff; border-radius: 8px; color: #506bbe; }
-.reading-action:disabled { opacity: .4; cursor: default; }
 .reading-state { padding: 70px 30px; text-align: center; }
 @media (max-width: 800px) {
   .reading-layout { grid-template-columns: 230px minmax(0, 1fr); padding: 10px; gap: 10px; }
-  .reading-header { gap: 16px; padding: 16px; }
-  .breadcrumb-chapter { display: none; }
   .reading-main { padding: 20px 16px; }
   article { padding: 22px 20px; }
   h2 { font-size: 23px; }
@@ -313,10 +327,7 @@ h2 { font-size: 34px; margin: 14px 0 18px; letter-spacing: -.6px; }
   .reading-sidebar { flex-shrink: 0; max-height: 260px; border-right: 0; border-bottom: 1px solid #e5eaf5; padding: 20px; }
   .reading-main { overflow: visible; flex-shrink: 0; }
   .reading-hint { display: none; }
-  .reading-breadcrumb { display: none; }
-  .reading-return { margin-left: auto; }
   .lesson-navigation { gap: 8px; }
-  .reading-action { padding: 10px; }
 }
 @container historical-article (max-width: 580px) {
   .history-heading { gap: 18px; }

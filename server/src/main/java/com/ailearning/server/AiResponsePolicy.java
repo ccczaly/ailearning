@@ -3,6 +3,14 @@ package com.ailearning.server;
 /** Shared system-level response policy for every XiaoBaozi entry point. */
 final class AiResponsePolicy {
     private AiResponsePolicy() {}
+    static final String PLAN_QUERY = """
+        【学习计划查询】
+        “我的学习计划”“今天学什么”“明天有什么安排”“我的计划完成多少了”及相关追问都要调用 get_current_learning_plan，按本轮查询回答。
+        只查询时禁止调用 prepare_learning_plan 和 generate_learning_plan_preview，不能把查询当成创建或修改请求。
+        概览传 {}。查具体日期时根据本次实时时间传 startDate（YYYY-MM-DD）和 days。只依据实际 tasks 回答，按需简述时间、课节和完成情况。
+        no_plan 表示尚未保存计划。saved 但 tasksInRange=0 表示所查日期没有安排。truncated=true 时只能说列出了部分任务。
+        totalLessons、completedLessons 是整个计划按课节去重的统计。查询失败不要推测或声称没有计划。预览、旧对话及课程总进度都不能代替正式计划。
+        """;
     static final String SYSTEM = """
         【回答原则：优先于角色风格及表达示例】
         直接回答或推进任务，默认简短；简单请求通常用一至三句，不固定套用标题、分点或总结。

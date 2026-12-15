@@ -1,5 +1,7 @@
 package com.ailearning.server;
 
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.UUID;
@@ -8,6 +10,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
@@ -23,6 +27,7 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
@@ -45,6 +50,7 @@ class AiIntegrationTests {
     @Autowired JdbcTemplate jdbc;
     @Autowired AiRepository repository;
     @Autowired LearningController learning;
+    @Autowired LearningPlanController plans;
     @MockitoBean ChatModel model;
     @MockitoSpyBean AiService ai;
     @MockitoSpyBean UserMemoryService memories;
@@ -73,8 +79,11 @@ class AiIntegrationTests {
 
     static ChatResponse chunk(String text) { return new ChatResponse(List.of(new Generation(new AssistantMessage(text)))); }
     static ChatResponse progressCall(String id,String arguments) {
+        return toolCall(id, AiProgressTool.NAME, arguments);
+    }
+    static ChatResponse toolCall(String id, String name, String arguments) {
         return new ChatResponse(List.of(new Generation(AssistantMessage.builder().content("")
-            .toolCalls(List.of(new AssistantMessage.ToolCall(id,"function",AiProgressTool.NAME,arguments))).build())));
+            .toolCalls(List.of(new AssistantMessage.ToolCall(id,"function",name,arguments))).build())));
     }
 
     MvcResult start(String body) throws Exception {
@@ -113,8 +122,7 @@ class AiIntegrationTests {
                 .map(ToolResponseMessage.class::cast).findFirst();
             if(response.isEmpty()) {
                 var options=(ToolCallingChatOptions)prompt.getOptions();
-                assertEquals(1,options.getToolCallbacks().size());
-                assertEquals(AiProgressTool.NAME,options.getToolCallbacks().getFirst().getToolDefinition().name());
+                assertTrue(options.getToolCallbacks().stream().anyMatch(tool -> AiProgressTool.NAME.equals(tool.getToolDefinition().name())));
                 return Flux.just(progressCall("progress-1","{}"));
             }
             var snapshot=new tools.jackson.databind.ObjectMapper().readTree(response.get().getResponses().getFirst().responseData());
@@ -145,6 +153,94 @@ class AiIntegrationTests {
         verify(progressQuery,times(2)).read(userId);
         verify(model,times(4)).stream(any(Prompt.class));
         assertEquals(List.of("user","assistant","user","assistant"),repository.messages(conversation).stream().map(AiRepository.Message::role).toList());
+    }
+
+    private LearningPlanController.Plan savePlan(String owner, String goal) {
+        var date = LocalDate.now(ZoneId.of("Asia/Shanghai")).plusDays(1);
+        var day = new AiPlanController.StudyDay(date.toString(), date.getDayOfWeek().getValue(),
+            List.of(new AiPlanController.Slot("20:17", "20:47")));
+        var preferences = new AiPlanController.Preferences(goal, "beginner", 0, List.of(), null, List.of(day));
+        var task = new LearningPlanController.Task(lessonId(), "llm-basics", "ignored", "ignored", 30, false,
+            day.date(), 30, 1, 1, 1217, 1247, null);
+        return plans.put(new LearningPlanController.Plan(1, preferences, day.date(), List.of(task)),
+            new UsernamePasswordAuthenticationToken(owner, "test"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void planPreviewDoneEventDistinguishesAdjustmentsFromNewPlans(boolean adjustment) throws Exception {
+        savePlan(username, "foundation");
+        String patch = adjustment ? "{\"useCurrent\":true}" : "{\"reset\":true,\"goal\":\"foundation\"}";
+        when(model.stream(any(Prompt.class))).thenReturn(
+            Flux.just(toolCall("prepare", "prepare_learning_plan", patch)),
+            Flux.just(toolCall("preview", "generate_learning_plan_preview", "{}")),
+            Flux.just(chunk("请确认预览。")));
+        var body = finish(start("{\"message\":\"生成计划预览\"}")).getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
+        var data = body.lines().dropWhile(line -> !line.equals("event:done"))
+            .filter(line -> line.startsWith("data:")).findFirst().orElseThrow();
+        var done = new tools.jackson.databind.ObjectMapper().readTree(data.substring("data:".length()));
+        assertEquals("foundation", done.get("proposals").get(0).get("goal").asString());
+        assertEquals(adjustment, done.get("adjustsSavedPlan").booleanValue());
+    }
+
+    private tools.jackson.databind.JsonNode askForPlan(String request) throws Exception {
+        clearInvocations(model);
+        when(model.stream(any(Prompt.class))).thenReturn(
+            Flux.just(toolCall("plan-1", "get_current_learning_plan", "{}")), Flux.just(chunk("查询完成。")));
+        var body = finish(start(request)).getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(body.contains("event:done"), body);
+        assertTrue(body.contains("\"proposals\":[]"), body);
+        var prompts = ArgumentCaptor.forClass(Prompt.class);
+        verify(model, times(2)).stream(prompts.capture());
+        var initial = prompts.getAllValues().getFirst();
+        var options = (ToolCallingChatOptions) initial.getOptions();
+        assertTrue(options.getToolCallbacks().stream().anyMatch(tool -> "get_current_learning_plan".equals(tool.getToolDefinition().name())));
+        assertFalse(initial.getContents().contains("\"startTime\":\"20:17\""));
+        var response = (ToolResponseMessage) prompts.getValue().getLastUserOrToolResponseMessage();
+        return new tools.jackson.databind.ObjectMapper().readTree(response.getResponses().getFirst().responseData());
+    }
+
+    @Test void planQueryReadsFreshSavedTasksAcrossHomeLessonAndPreviewWithoutChangingDrafts() throws Exception {
+        var saved = savePlan(username, "foundation");
+        var home = askForPlan("{\"message\":\"我的学习计划是什么？\"}");
+        assertEquals("saved", home.get("status").asString());
+        assertEquals("foundation", home.get("goal").asString());
+        assertEquals(1, home.get("totalLessons").intValue());
+        assertEquals(0, home.get("completedLessons").intValue());
+        var task = home.get("tasks").get(0);
+        assertEquals(saved.tasks().getFirst().title(), task.get("title").asString());
+        assertEquals(saved.tasks().getFirst().date(), task.get("date").asString());
+        assertEquals("20:17", task.get("startTime").asString());
+        assertEquals("20:47", task.get("endTime").asString());
+        assertFalse(task.get("completed").booleanValue());
+
+        savePlan(username, "all");
+        jdbc.update("INSERT INTO user_section_progress(user_id,section_id,status,completed_at) VALUES(?,?,'COMPLETED',CURRENT_TIMESTAMP(3))",
+            userId, lessonId());
+        var lesson = askForPlan("{\"message\":\"我的计划完成多少了？\",\"sectionId\":" + lessonId() + "}");
+        assertEquals("all", lesson.get("goal").asString());
+        assertEquals(1, lesson.get("completedLessons").intValue());
+        assertTrue(lesson.get("tasks").get(0).get("completed").booleanValue());
+
+        long previewId = latestConversation();
+        var draft = new tools.jackson.databind.ObjectMapper().writeValueAsString(
+            new PlanTaskTools.Draft("agent", "familiar", saved.preferences().schedule()));
+        jdbc.update("INSERT INTO ai_plan_drafts(user_id,conversation_id,draft_json,status) VALUES(?,?,?,'preview_pending')",
+            userId, previewId, draft);
+        var planPage = askForPlan("{\"message\":\"查看已保存的计划\",\"previewConversationId\":" + previewId + "}");
+        assertEquals("all", planPage.get("goal").asString());
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM ai_plan_drafts WHERE user_id=?", Integer.class, userId));
+        assertEquals(draft, jdbc.queryForObject("SELECT draft_json FROM ai_plan_drafts WHERE user_id=? AND conversation_id=? AND status='preview_pending'",
+            String.class, userId, previewId));
+    }
+
+    @Test void planQueryWithoutOwnPlanDoesNotExposeAnotherAccountOrCreateDraft() throws Exception {
+        savePlan(createUser(), "foundation");
+        var result = askForPlan("{\"message\":\"明天要学什么？\",\"sectionId\":" + lessonId() + "}");
+        assertEquals("no_plan", result.get("status").asString());
+        assertFalse(result.has("goal"));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM ai_plan_drafts WHERE user_id=?", Integer.class, userId));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM learning_plans WHERE user_id=?", Integer.class, userId));
     }
 
     @Test void regularExplanationsDoNotQueryProgress() throws Exception {

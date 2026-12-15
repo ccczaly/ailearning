@@ -42,4 +42,7 @@ import titleImage from "../assets/hero-title.png";
   transform: translateY(-53%);
   user-select: none;
 }
+@media (max-height: 760px) {
+  .hero-heading-group { max-width: 500px; }
+}
 </style>

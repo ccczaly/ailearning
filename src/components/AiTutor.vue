@@ -6,14 +6,18 @@ import { auth } from '../auth';
 import { createAiDrawerState, createAiHistory } from '../ai-history';
 import type { AiHistoryContext } from '../ai-history';
 import { renderAiMarkdown } from '../ai-markdown';
-import type { Preferences } from '../learning-plan';
 import { useRouter } from 'vue-router';
-import { pendingPlanProposal } from '../plan-proposal';
+import { pendingPlanProposal, type PlanProposal } from '../plan-proposal';
 import mentorImage from '../assets/xiaobaozi.png';
 
-const props = withDefaults(defineProps<{ sectionId?: number; sectionTitle?: string; contextReady?: boolean; planContext?: Preferences }>(), { contextReady: true });
+const props = withDefaults(defineProps<{
+  sectionId?: number;
+  sectionTitle?: string;
+  contextReady?: boolean;
+  previewConversationId?: number;
+  onProposal?: (proposal: PlanProposal) => void;
+}>(), { contextReady: true });
 const router = useRouter();
-const emit = defineEmits<{ proposal: [value: Preferences] }>();
 type DisplayMessage = Omit<AiMessage, 'status'> & { status: AiMessage['status'] | 'GENERATING' };
 const visible = ref(false);
 const dialog = ref<HTMLElement>();
@@ -27,9 +31,11 @@ const streaming = ref(false);
 const historyLoading = ref(false);
 const historyFailed = ref(false);
 const error = ref('');
-const scopeLabel = computed(() => props.sectionTitle || '学习与 AI 入门');
+const creatingPlan = ref(false);
+const planPrompt = '帮我创建学习计划，';
+const scopeLabel = computed(() => props.sectionTitle || (creatingPlan.value ? '创建学习计划' : '学习与 AI 入门'));
 const quickPrompts = computed(() => props.sectionId === undefined
-  ? ['我的学习进度怎么样？上次学到哪里了？', '用简单的例子解释大语言模型', '帮我制定今天的学习计划']
+  ? ['我的学习进度怎么样？上次学到哪里了？', '用简单的例子解释大语言模型', '查看我的学习计划，今天要学什么？']
   : ['请用通俗的话解释这节内容。', '请结合这节内容举一个生活中的例子。', '请根据这节内容出一道题，先不要告诉我答案。']);
 let generation: AbortController | undefined;
 let pendingAssistant: DisplayMessage | undefined;
@@ -59,6 +65,8 @@ function stop() {
   cancelHistory(); revision++;
 }
 function close() {
+  if (creatingPlan.value && draft.value === planPrompt) draft.value = '';
+  creatingPlan.value = false;
   if (panelContext) drawer.rememberOpen(panelContext, false);
   panelContext = undefined;
   stop(); visible.value = false;
@@ -97,7 +105,7 @@ async function restoreHistory(current: number, selectedId?: number) {
     return false;
   } finally { if (current === revision) historyLoading.value = false; }
 }
-async function open(question?: string) {
+async function open(question?: string, createPlan = false) {
   mayAutoRestore = false;
   if (!visible.value) previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
   stop();
@@ -105,6 +113,18 @@ async function open(question?: string) {
   panelContext = props.contextReady === false ? undefined : historyContext();
   if (panelContext) drawer.rememberOpen(panelContext, true);
   const current = ++revision;
+  creatingPlan.value = createPlan;
+  if (createPlan) {
+    // Start a separate draft without overwriting the last selected chat until the user sends.
+    conversationId.value = undefined;
+    messages.value = [];
+    historyFailed.value = false;
+    draft.value = planPrompt;
+    void refreshConversations(current);
+    await nextTick();
+    if (visible.value && current === revision) input.value?.focus();
+    return;
+  }
   historyLoading.value = true;
   if (question) draft.value = question;
   await nextTick(); dialog.value?.focus();
@@ -114,7 +134,7 @@ async function open(question?: string) {
   if (visible.value && current === revision) input.value?.focus();
   if (question && restored && visible.value && current === revision) await send();
 }
-async function openPlan() { await open(); }
+async function openPlan() { await open(undefined, true); }
 defineExpose({ open, openPlan });
 
 function restoreOpenDrawer() {
@@ -126,6 +146,7 @@ function restoreOpenDrawer() {
 
 function newConversation() {
   if (streaming.value || props.contextReady === false) return;
+  creatingPlan.value = false;
   cancelHistory(); revision++;
   const context = historyContext();
   if (context) history.remember(context, null);
@@ -134,6 +155,8 @@ function newConversation() {
 }
 async function chooseConversation(event: Event) {
   if (streaming.value) return;
+  if (creatingPlan.value) draft.value = '';
+  creatingPlan.value = false;
   const id = Number((event.target as HTMLSelectElement).value);
   if (!id) { newConversation(); return; }
   const current = ++revision;
@@ -165,7 +188,7 @@ async function send(question = draft.value) {
   await scrollToBottom();
   try {
     if (controller.signal.aborted || current !== revision || !visible.value) return;
-    await streamAiChat({ message, sectionId: context.sectionId, conversationId: conversationId.value, planContext: props.planContext }, {
+    await streamAiChat({ message, sectionId: context.sectionId, conversationId: conversationId.value, previewConversationId: props.previewConversationId }, {
       meta(data) {
         if (current !== revision || controller.signal.aborted || !visible.value) return;
         conversationId.value = data.conversationId;
@@ -175,13 +198,14 @@ async function send(question = draft.value) {
         }
       },
       delta(text) { if (current === revision && !controller.signal.aborted) assistant.content += text; },
-      done(actions = [], proposals = []) {
+      done(actions = [], proposals = [], adjustsSavedPlan = false) {
         if (current === revision && !controller.signal.aborted) {
           assistant.actions = actions; assistant.status = 'COMPLETED';
-          if (proposals[0]) {
-            if (props.planContext) emit('proposal', proposals[0]);
+          if (proposals[0] && conversationId.value) {
+            const proposal = { conversationId: conversationId.value, preferences: proposals[0], adjustsSavedPlan };
+            if (props.onProposal) props.onProposal(proposal);
             else {
-              pendingPlanProposal.value = { userId: context.userId, preferences: proposals[0] };
+              pendingPlanProposal.value = { userId: context.userId, ...proposal };
               void router.push('/learning-plan');
             }
             close();
@@ -214,6 +238,7 @@ function inputKeydown(event: KeyboardEvent) {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); void send(); }
 }
 watch(() => [props.sectionId, props.contextReady] as const, () => {
+  creatingPlan.value = false;
   stop(); const current = ++revision;
   conversationId.value = undefined; messages.value = []; conversations.value = []; draft.value = ''; error.value = ''; historyFailed.value = false;
   if (visible.value) {
@@ -247,11 +272,16 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('keydown', keydown)
         </div>
         <div ref="scrollArea" class="ai-messages" :aria-busy="streaming || historyLoading" @scroll="onScroll">
           <p v-if="historyLoading && !messages.length" class="ai-loading" role="status">正在加载对话…</p>
+          <div v-else-if="creatingPlan && !messages.length" class="ai-welcome">
+            <h3>想学什么，什么时候有空？</h3>
+            <p>告诉我学习目标和大致时间，我会先生成一份可以调整的预览。</p>
+            <p class="plan-example">例如，我想学 Agent，工作日晚上学一小时，周末休息。</p>
+          </div>
           <div v-else-if="!messages.length" class="ai-welcome">
             <span class="ai-welcome-icon" aria-hidden="true">✧</span><h3>一起把知识学明白</h3>
             <p>{{ sectionId === undefined ? '可以问我当前账号的学习进度，或从一个小问题开始。' : '我会结合当前课节，帮你理解概念、举例和练习。' }}</p>
             <p v-if="conversations.length" class="ai-history-hint">已保存 {{ conversations.length }} 段对话，可在上方选择并继续。</p>
-            <div class="ai-prompts"><button v-for="(prompt, index) in quickPrompts" :key="prompt" type="button" :disabled="historyLoading || historyFailed" @click="send(prompt)"><span>{{ sectionId === undefined ? ['学习进度', '概念解释', '学习计划'][index] : ['解释这节', '举个例子', '考考我'][index] }}</span><span aria-hidden="true">↗</span></button></div>
+            <div class="ai-prompts"><button v-for="(prompt, index) in quickPrompts" :key="prompt" type="button" :disabled="historyLoading || historyFailed" @click="send(prompt)"><span>{{ sectionId === undefined ? ['学习进度', '概念解释', '查看学习计划'][index] : ['解释这节', '举个例子', '考考我'][index] }}</span><span aria-hidden="true">↗</span></button></div>
           </div>
           <ol v-else class="ai-message-list" aria-label="对话消息">
             <li v-for="(message, index) in messages" :key="message.id ?? `local-${index}`" class="ai-message" :class="message.role">
@@ -261,7 +291,7 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('keydown', keydown)
               <span v-else-if="message.status === 'GENERATING'" class="ai-thinking">正在思考<span class="ai-dots" aria-hidden="true">···</span></span>
               <span v-else class="ai-empty">{{ message.status === 'CANCELLED' ? '回答已停止。' : '这次没有收到回答。' }}</span>
               <div v-if="message.role === 'assistant' && message.status === 'COMPLETED' && message.actions?.length" class="ai-message-actions">
-                <a v-for="action in message.actions" :key="action.type" :href="action.url" class="ai-continue-learning" :data-action-type="action.type">{{ action.label }} <span aria-hidden="true">→</span></a>
+                <RouterLink v-for="action in message.actions" :key="action.type" :to="action.url" class="app-button app-button--compact app-button--secondary" :data-action-type="action.type" @click.exact="close">{{ action.label }} <span aria-hidden="true">→</span></RouterLink>
               </div>
               <span v-if="message.role === 'assistant' && message.content && message.status === 'CANCELLED'" class="ai-message-status">已停止生成</span>
               <span v-if="message.role === 'assistant' && message.content && message.status === 'FAILED'" class="ai-message-status">回答未完成</span>
@@ -272,7 +302,7 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('keydown', keydown)
         <form class="ai-composer" @submit.prevent="send()">
           <label class="ai-sr-only" for="ai-question">向 AI 助教提问</label>
           <textarea id="ai-question" ref="input" v-model="draft" :disabled="streaming || historyLoading" maxlength="1000" rows="3" placeholder="把你的问题告诉小包子…" @keydown="inputKeydown"></textarea>
-          <div class="ai-compose-actions"><span>{{ draft.length }}/1000 <span class="ai-key-hint">· Shift + Enter 换行</span></span><button v-if="streaming" class="ai-stop" type="button" @click="stop"><span aria-hidden="true">■</span> 停止生成</button><button v-else class="ai-send" type="submit" :disabled="!draft.trim() || historyLoading || historyFailed">发送 <span aria-hidden="true">↑</span></button></div>
+          <div class="ai-compose-actions"><span>{{ draft.length }}/1000 <span class="ai-key-hint">· Shift + Enter 换行</span></span><button v-if="streaming" class="app-button app-button--compact app-button--secondary" type="button" @click="stop"><span aria-hidden="true">■</span> 停止生成</button><button v-else class="app-button app-button--compact" type="submit" :disabled="!draft.trim() || historyLoading || historyFailed">发送 <span aria-hidden="true">↑</span></button></div>
         </form>
         <p class="ai-footnote" role="status">{{ streaming ? '正在生成回答…' : 'AI 回答可能有误，可结合课程内容核对。' }}</p>
       </section>
@@ -298,7 +328,8 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('keydown', keydown)
 .ai-messages { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 25px 24px; scroll-behavior: auto; }
 .ai-loading { text-align: center; color: #8493ac; padding-top: 45px; }
 .ai-welcome { display: flex; flex-direction: column; align-items: center; padding: 35px 5px 12px; text-align: center; }
-.ai-welcome-icon { display: grid; place-items: center; width: 66px; height: 66px; margin-bottom: 7px; color: #7592db; border-radius: 24px; background: linear-gradient(145deg, #e5efff, #f0ecff); font-size: 40px; }
+.ai-welcome-icon { display: grid; place-items: center; width: 66px; height: 66px; margin-bottom: 7px; color: #7592db; border-radius: 24px; background: #e5efff; font-size: 40px; }
+.ai-welcome > .plan-example { margin-top: 18px; color: var(--app-text); }
 .ai-welcome h3 { font-size: 21px; font-weight: 600; margin: 16px 0 8px; }
 .ai-welcome > p { color: #7d8eab; font-size: 13px; line-height: 1.9; margin: 0; max-width: 310px; }
 .ai-welcome > .ai-history-hint { margin-top: 12px; color: #5977b0; font-size: 12px; }
@@ -338,16 +369,10 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('keydown', keydown)
 .ai-composer textarea::placeholder { color: #a0acc1; }
 .ai-compose-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 8px; }
 .ai-compose-actions > span { font-size: 10px; color: #a0abc0; }
-.ai-compose-actions button { padding: 8px 14px; border-radius: 10px; font-size: 12px; white-space: nowrap; }
-.ai-send { background: #5c80db; color: white; }
-.ai-stop { background: #edf2fc; color: #617ab0; }
 .ai-footnote { flex-shrink: 0; text-align: center; font-size: 10px; color: #9aa7bd; margin: 12px 0 16px; }
 .ai-dialog button:disabled, .ai-dialog select:disabled { opacity: .5; cursor: default; }
 .ai-dialog textarea:disabled { opacity: .65; }
 .ai-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 @media (max-width: 560px) { .ai-header { padding: 18px 18px 15px; }.ai-toolbar, .ai-scope { padding-left: 18px; padding-right: 18px; }.ai-messages { padding-left: 18px; padding-right: 18px; }.ai-composer, .ai-error { margin-left: 18px; margin-right: 18px; }.ai-key-hint { display: none; }.ai-welcome { padding-top: 18px; }.ai-welcome-icon { width: 52px; height: 52px; }.ai-prompts { margin-top: 20px; } }
 .ai-message-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
-.ai-continue-learning { display: inline-flex; align-items: center; padding: 10px 18px; border-radius: 12px; background: #e9effd; color: #365da8; font-weight: 600; text-decoration: none; }
-.ai-continue-learning:hover { background: #dce7ff; }
-.ai-continue-learning:focus-visible { outline: 2px solid #587dcc; outline-offset: 3px; }
 </style>

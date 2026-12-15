@@ -16,9 +16,10 @@ public class LearningPlanController {
     private final JdbcTemplate jdbc;
     private final Accounts accounts;
     private final LearningController learning;
+    private final LearningPlanReader reader;
     private static final ObjectMapper JSON = new ObjectMapper();
-    public LearningPlanController(JdbcTemplate jdbc, Accounts accounts, LearningController learning) {
-        this.jdbc=jdbc; this.accounts=accounts; this.learning=learning;
+    public LearningPlanController(JdbcTemplate jdbc, Accounts accounts, LearningController learning, LearningPlanReader reader) {
+        this.jdbc=jdbc; this.accounts=accounts; this.learning=learning; this.reader=reader;
     }
     public record Task(long id, String slug, String title, String module, int minutes, boolean completed,
                        String date, int duration, int part, int parts, int startMinute, int endMinute, String blockId) {}
@@ -27,25 +28,8 @@ public class LearningPlanController {
     @GetMapping
     @Transactional(readOnly=true)
     public org.springframework.http.ResponseEntity<Plan> get(Authentication authentication) {
-        var plan=read(accounts.profile(authentication.getName()).id());
+        var plan=reader.read(accounts.profile(authentication.getName()).id());
         return plan==null ? org.springframework.http.ResponseEntity.noContent().build() : org.springframework.http.ResponseEntity.ok(plan);
-    }
-
-    private Plan read(long userId) {
-        var plans=jdbc.query("SELECT preferences_json,started FROM learning_plans WHERE user_id=?",
-            (rs,n) -> new Plan(1, JSON.readValue(rs.getString(1), AiPlanController.Preferences.class), rs.getString(2), List.of()), userId);
-        if(plans.isEmpty()) return null;
-        var tasks=jdbc.query("""
-            SELECT t.*,s.title,s.estimated_minutes,p.status AS progress_status,k.module_title
-            FROM learning_plan_tasks t JOIN knowledge_sections s ON s.id=t.section_id
-            JOIN (SELECT p.slug,m.title AS module_title FROM knowledge_points p JOIN learning_modules m ON m.id=p.module_id) k ON k.slug=t.course_slug
-            LEFT JOIN user_section_progress p ON p.user_id=t.user_id AND p.section_id=t.section_id
-            WHERE t.user_id=? ORDER BY t.task_order
-            """, (rs,n) -> new Task(rs.getLong("section_id"),rs.getString("course_slug"),rs.getString("title"),rs.getString("module_title"),
-                rs.getInt("estimated_minutes")>0 ? rs.getInt("estimated_minutes") : 20,"COMPLETED".equals(rs.getString("progress_status")),
-                rs.getString("study_date"),rs.getInt("end_minute")-rs.getInt("start_minute"),rs.getInt("part"),rs.getInt("parts"),rs.getInt("start_minute"),rs.getInt("end_minute"),rs.getString("block_id")),userId);
-        var plan=plans.getFirst();
-        return new Plan(1,plan.preferences(),plan.started(),tasks);
     }
 
     @PutMapping
@@ -63,7 +47,7 @@ public class LearningPlanController {
             INSERT INTO learning_plan_tasks(user_id,task_order,section_id,course_slug,study_date,start_minute,end_minute,part,parts,block_id)
             VALUES(?,?,?,?,?,?,?,?,?,?)
             """,userId,order++,task.id(),task.slug(),task.date(),task.startMinute(),task.endMinute(),task.part(),task.parts(),task.blockId());
-        return read(userId);
+        return reader.read(userId);
     }
 
     private void validate(Plan plan) {

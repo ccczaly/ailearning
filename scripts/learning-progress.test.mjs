@@ -24,7 +24,7 @@ async function mount({ failWrite = false, query = {}, slug = 'llm-basics' } = {}
       const sectionId = Number(path.split('/').at(-1));
       const change = JSON.parse(options.body);
       writes.push({ sectionId, ...change });
-      if (failWrite) throw new Error('offline');
+      if (typeof failWrite === 'function' ? failWrite(change) : failWrite) throw new Error('offline');
       const entries = saved.sections.filter(s => s.sectionId !== sectionId);
       const previous = saved.sections.find(s => s.sectionId === sectionId);
       entries.push({ sectionId, status: change.completed === undefined ? previous?.status ?? 'IN_PROGRESS' : change.completed ? 'COMPLETED' : 'IN_PROGRESS' });
@@ -40,7 +40,7 @@ async function mount({ failWrite = false, query = {}, slug = 'llm-basics' } = {}
     .replaceAll("from 'vue'", `from '${import.meta.resolve('vue')}'`)
     .replaceAll("from 'vue-router'", `from '${routerUrl}'`)
     .replaceAll("from '../api'", `from '${apiUrl}'`)
-    .replaceAll("from '../auth'", `from '${url('export const auth = { user: { id: 1 } };')}'`)
+    .replaceAll("from '../auth'", `from '${url(prefix + ' export const auth = ctx.auth = { user: { id: 1 } };')}'`)
     .replaceAll("from '../reading-position'", `from '${url('export function rememberReadingSection() {} export function restoreReadingSection(user,slug,sections,query) { return sections.some(s=>s.id===Number(query)) ? Number(query) : sections[0]?.id; }')}'`)
     .replaceAll("from '../markdown'", `from '${url('export const renderLessonMarkdown = s => s;')}'`)
     .replaceAll("from '../data/course-catalog'", `from '${url(`export const courseCatalog = ${JSON.stringify(courseCatalog)};`)}'`)
@@ -48,7 +48,7 @@ async function mount({ failWrite = false, query = {}, slug = 'llm-basics' } = {}
   component.render = () => null;
   const app = renderer.createApp({ render: () => h(component) }); app.mount({});
   await settle();
-  return { state: app._instance.subTree.component.setupState, writes, cleanup() { app.unmount(); delete globalThis[`progressContext${id}`]; } };
+  return { state: app._instance.subTree.component.setupState, writes, context, cleanup() { app.unmount(); delete globalThis[`progressContext${id}`]; } };
 }
 test('server reading location restores across devices and explicit URL takes priority', async () => {
   for (const [query, expected] of [[{}, 2], [{ section: '1' }, 1]]) {
@@ -69,6 +69,36 @@ test('all published lessons are directly accessible through links and selection'
     view.state.select(1); await settle();
     assert.equal(view.state.selectedId, 1);
     assert.equal(view.state.lessons.length, 3);
+    assert.deepEqual(view.writes, [{ sectionId: 3 }, { sectionId: 1 }]);
+    view.context.route.query = { section: '2' }; await settle();
+    assert.equal(view.state.selectedId, 2);
+    assert.deepEqual(view.writes.map(write => write.sectionId), [3, 1, 2]);
+  } finally { view.cleanup(); }
+});
+
+test('retry after a failed mark-as-read repeats the original write, not a visit', async () => {
+  let offline = true;
+  const view = await mount({ slug: 'agents', failWrite: change => change.completed && offline });
+  try {
+    assert.equal(await view.state.saveProgress(2, true), false);
+    assert.match(view.state.progressError, /已读状态保存失败/);
+    offline = false;
+    await view.state.retryProgress();
+    assert.deepEqual(view.writes, [
+      { sectionId: 2 }, { sectionId: 2, completed: true }, { sectionId: 2, completed: true },
+    ]);
+    assert.equal(view.state.progress.completed, 1);
+    assert.equal(view.state.progressError, '');
+  } finally { view.cleanup(); }
+});
+
+test('a queued progress write cannot start under a new account', async () => {
+  const view = await mount({ slug: 'agents' });
+  try {
+    const write = view.state.saveProgress(2, true);
+    view.context.auth.user = { id: 9 };
+    assert.equal(await write, false);
+    assert.deepEqual(view.writes, [{ sectionId: 2 }]);
   } finally { view.cleanup(); }
 });
 

@@ -65,10 +65,8 @@ async function submit() {
     ></video>
     <div v-if="showBackgroundVideo && !registering" class="login-overlay" aria-hidden="true"></div>
     <section class="login-card">
-      <div class="login-brand">✦ LearnAI</div>
-      <p class="login-eyebrow">开启你的 AI 学习之旅</p>
-      <h1>{{ registering ? '创建账号' : '欢迎回来' }}</h1>
-      <p class="login-description">{{ registering ? '注册，开启你的知识宇宙。' : '登录，继续探索你的知识宇宙。' }}</p>
+      <div class="login-brand"><span aria-hidden="true">✦</span> LearnAI</div>
+      <h1>{{ registering ? '创建账号' : '登录账号' }}</h1>
       <p v-if="message" role="status" class="login-message">{{ message }}</p>
       <form @submit.prevent="submit">
         <label for="username">账号</label>
@@ -76,12 +74,12 @@ async function submit() {
         <label for="password">密码</label>
         <input id="password" v-model="password" type="password" :autocomplete="registering ? 'new-password' : 'current-password'" required placeholder="请输入密码" :disabled="busy" />
         <template v-if="registering">
-          <p id="register-help" class="register-help">账号为 3–64 位字母、数字、点、下划线或短横线；密码至少 12 个字符，最多 72 个 UTF-8 字节。</p>
+          <p id="register-help" class="register-help">账号为 3–64 位字母、数字、点、下划线或短横线。密码至少 12 个字符，最多 72 个 UTF-8 字节。</p>
           <label for="confirmation">确认密码</label>
           <input id="confirmation" v-model="confirmation" type="password" autocomplete="new-password" required placeholder="请再次输入密码" :disabled="busy" />
         </template>
         <p v-if="error" role="alert" class="login-error">{{ error }}</p>
-        <button class="login-submit" type="submit" :disabled="busy">{{ busy ? '正在提交…' : registering ? '注册' : '登录' }}</button>
+        <button class="app-button login-submit" type="submit" :disabled="busy">{{ busy ? '正在提交…' : registering ? '注册' : '登录' }}</button>
       </form>
       <p class="login-footnote">
         {{ registering ? '已有账号？' : '还没有账号？' }}
@@ -91,23 +89,21 @@ async function submit() {
   </main>
 </template>
 <style scoped>
-.login-page { position: relative; isolation: isolate; flex: 1; display: grid; place-items: center; padding: 24px; overflow: auto; background: radial-gradient(ellipse at 20% 20%, #e3eaff, transparent 55%), radial-gradient(ellipse at 90% 80%, #e9e0ff, transparent 50%), #f8faff; }
+.login-page { position: relative; isolation: isolate; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; padding: 16px; overflow: auto; background: var(--app-surface); }
 .login-background { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; z-index: -2; }
 .login-overlay { position: fixed; inset: 0; background: rgb(18 25 48 / 18%); pointer-events: none; z-index: -1; }
-.login-card { width: min(100%, 440px); padding: 40px; background: #ffffffeb; border: 1px solid white; border-radius: 28px; box-shadow: 0 20px 70px #6375b51a; backdrop-filter: blur(12px); }
-.login-brand { font-size: 23px; font-weight: 750; color: #5264c8; }
-.login-eyebrow { margin-top: 28px; color: #7382ad; font-size: 12px; letter-spacing: 2px; }
-h1 { margin: 10px 0; font-size: 32px; }
-.login-description, .login-footnote { color: #7c869e; line-height: 1.7; }
-form { display: grid; gap: 12px; margin-top: 28px; }
+.login-card { width: min(100%, 440px); padding: clamp(20px, 6vw, 40px); background: white; border: 1px solid var(--app-line); border-radius: 16px; }
+.login-brand { display: flex; align-items: center; gap: 10px; font-size: 23px; font-weight: 750; letter-spacing: -.7px; }
+.login-brand span { font-size: 32px; color: #6787ed; }
+h1 { margin: 18px 0; font-size: 28px; }
+form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin-top: 24px; }
 label { font-weight: 600; }
-input { width: 100%; padding: 13px 15px; border: 1px solid #dce2f3; background: #fbfcff; border-radius: 10px; margin-bottom: 8px; }
-input:focus { outline: 2px solid #899aee; outline-offset: 2px; }
-.login-submit { margin-top: 6px; padding: 14px; border-radius: 12px; color: white; background: #6375df; font-weight: 600; }
-button:disabled { opacity: .6; cursor: wait; }
+input { width: 100%; padding: 13px 15px; border: 1px solid var(--app-line); background: var(--app-surface); border-radius: 10px; margin-bottom: 8px; }
+.login-submit { margin-top: 6px; }
+.login-submit:disabled { cursor: wait; }
 .login-error { color: #af334e; margin: 0; }
-.login-message { color: #675297; background: #f3efff; padding: 12px; border-radius: 8px; }
-.login-footnote { text-align: center; font-size: 12px; margin-bottom: 0; }
-.register-help { color: #7c869e; font-size: 12px; line-height: 1.6; margin: 0; }
-.login-footnote a { color: #5264c8; font-weight: 600; }
+.login-message { color: var(--app-primary-hover); background: var(--app-surface); padding: 12px; border-radius: 8px; }
+.login-footnote { color: var(--app-muted); text-align: center; margin-bottom: 0; }
+.register-help { color: var(--app-muted); font-size: 13px; margin: 0; }
+.login-footnote a { color: var(--app-primary-hover); font-weight: 600; }
 </style>

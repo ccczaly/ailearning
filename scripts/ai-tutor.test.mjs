@@ -42,6 +42,8 @@ async function mount({ props = {}, local = storage(), session = storage(), list,
   const calls = [];
   const id = ++sequence;
   const context = {
+    pendingPlanProposal: { value: null },
+    async push(path) { calls.push({ type: 'navigate', path }); },
     async api(url, options) { calls.push({ type: 'plan', body: JSON.parse(options.body) }); return {message: '请补充学习目标', proposal: null}; },
     auth: reactive({ user: { id: 1 }, ready: true }),
     async listConversations(sectionId, signal) { calls.push({ type: 'list', sectionId, signal }); return list ? list(sectionId, signal) : [conversation(3), conversation(2)]; },
@@ -60,8 +62,8 @@ async function mount({ props = {}, local = storage(), session = storage(), list,
   const authUrl = moduleUrl(`${contextCode} export const auth = context.auth;`);
   const imageUrl = moduleUrl("export default '';");
   const markdownUrl = moduleUrl('export const renderAiMarkdown = value => value;');
-  const routerUrl = moduleUrl('export const useRouter = () => ({ push: async () => {} });');
-  const proposalUrl = moduleUrl('export const pendingPlanProposal = { value: null };');
+  const routerUrl = moduleUrl(`${contextCode} export const useRouter = () => ({ push: context.push });`);
+  const proposalUrl = moduleUrl(`${contextCode} export const pendingPlanProposal = context.pendingPlanProposal;`);
   const compiled = script
     .replaceAll("from 'vue-router'", `from '${routerUrl}'`)
     .replaceAll("from '../plan-proposal'", `from '${proposalUrl}'`)
@@ -213,19 +215,80 @@ test('completed replies store structured actions without inserting them into tex
 });
 
 
-test('plan entry shares the regular conversation and sends plan context through chat', async () => {
-  const planContext = { goal: 'agent', level: 'beginner', minutes: 127, days: [1], startTime: '20:17' };
-  const tutor = await mount({ props: { planContext } });
+test('openPlan prefills a new chat and only follows the new conversation after the user sends', async () => {
+  const tutor = await mount({ props: { onProposal() {} } });
   try {
+    await tutor.exposed.open();
+    assert.equal(tutor.state.conversationId, 3);
     await tutor.exposed.openPlan();
-    await tutor.state.send('周一晚上20:17学习127分钟');
+    assert.equal(tutor.state.visible, true);
+    assert.equal(tutor.state.conversationId, undefined);
+    assert.deepEqual(tutor.state.messages, []);
+    assert.equal(tutor.state.draft, '帮我创建学习计划，');
+    assert.equal(tutor.calls.some(call => call.type === 'chat'), false);
+    tutor.state.draft += '周一晚上20:17学习127分钟';
+    await tutor.state.send();
     await tutor.state.send('先解释一下Agent');
     await tutor.state.send('按刚才的时间安排');
     const requests = tutor.calls.filter(call => call.type === 'chat');
     assert.equal(requests.length, 3);
+    assert.equal(requests[0].request.message, '帮我创建学习计划，周一晚上20:17学习127分钟');
+    assert.deepEqual(requests.map(({ request }) => request.conversationId), [undefined, 7, 7]);
     assert.equal(tutor.calls.some(call => call.type === 'plan'), false);
-    assert.deepEqual(requests[2].request.planContext, planContext);
-    assert.equal(requests[2].request.conversationId, requests[0].request.conversationId);
+    for (const { request } of requests) {
+      assert.equal('planContext' in request, false);
+      assert.equal(request.previewConversationId, undefined);
+    }
     assert.equal(tutor.state.messages.filter(message => message.role === 'user').length, 3);
   } finally { tutor.unmount(); }
+});
+
+test('the plan page receives its first proposal in place and only sends a draft ID during preview', async () => {
+  const preferences = { goal: 'agent', level: 'beginner', minutes: 0, days: [], schedule: [] };
+  let proposal;
+  const tutor = await mount({
+    props: { onProposal(value) { proposal = value; } },
+    list: async () => [],
+    stream(request, callbacks) {
+      callbacks.meta({ conversationId: 7, sectionId: null });
+      if (request.previewConversationId) callbacks.done([], [preferences], true);
+      else callbacks.done([], [preferences]);
+    },
+  });
+  try {
+    await tutor.exposed.openPlan();
+    await tutor.state.send('生成计划');
+    assert.deepEqual(proposal, { conversationId: 7, preferences, adjustsSavedPlan: false });
+    assert.equal(tutor.calls.some(call => call.type === 'navigate'), false);
+    assert.equal(tutor.context.pendingPlanProposal.value, null);
+    tutor.props.previewConversationId = 41;
+    await tutor.exposed.open('把预览中的周六改成休息');
+    const request = tutor.calls.filter(call => call.type === 'chat').at(-1).request;
+    assert.equal(request.previewConversationId, 41);
+    assert.equal('planContext' in request, false);
+    assert.deepEqual(proposal, { conversationId: 7, preferences, adjustsSavedPlan: true });
+  } finally { tutor.unmount(); }
+});
+
+test('home and lesson proposals carry the originating conversation into the plan page', async () => {
+  const preferences = { goal: 'rag', level: 'beginner', minutes: 0, days: [], schedule: [] };
+  for (const [sectionId, adjustsSavedPlan] of [[undefined, false], [41, true]]) {
+    const tutor = await mount({
+      props: { sectionId },
+      list: async () => [],
+      stream(request, callbacks) {
+        callbacks.meta({ conversationId: 9, sectionId: request.sectionId ?? null });
+        callbacks.done([], [preferences], adjustsSavedPlan);
+      },
+    });
+    try {
+      await tutor.exposed.open('帮我制定计划');
+      const request = tutor.calls.find(call => call.type === 'chat').request;
+      assert.equal(request.sectionId, sectionId);
+      assert.equal(request.previewConversationId, undefined);
+      assert.equal('planContext' in request, false);
+      assert.deepEqual(tutor.context.pendingPlanProposal.value, { userId: 1, conversationId: 9, preferences, adjustsSavedPlan });
+      assert.equal(tutor.calls.find(call => call.type === 'navigate')?.path, '/learning-plan');
+    } finally { tutor.unmount(); }
+  }
 });

@@ -1,6 +1,7 @@
 package com.ailearning.server;
 
 import java.util.*;
+import java.util.function.Supplier;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.definition.ToolDefinition;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -10,21 +11,44 @@ import tools.jackson.databind.ObjectMapper;
 final class PlanTaskTools {
     private static final ObjectMapper JSON = new ObjectMapper();
     @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
-    record Draft(String goal, String level, List<AiPlanController.StudyDay> schedule) {}
+    // Keep the source through follow-up turns. Older draft JSON has no source flag.
+    record Draft(String goal, String level, List<AiPlanController.StudyDay> schedule, Boolean adjustsSavedPlan) {
+        Draft(String goal, String level, List<AiPlanController.StudyDay> schedule) {
+            this(goal, level, schedule, false);
+        }
+    }
     record Result(String status, Draft draft, List<String> missingFields) {}
     record Patch(String goal, String level, List<AiPlanController.StudyDay> schedule, Boolean reset, Boolean useCurrent) {}
     private final JdbcTemplate jdbc;
     private final long userId, conversationId;
-    private final AiPlanController.Preferences current;
+    private final Long previewConversationId;
+    private final Supplier<AiPlanController.Preferences> current;
+    private String missingSource;
     private AiPlanController.Preferences proposal;
-    PlanTaskTools(JdbcTemplate jdbc, long userId, long conversationId, AiPlanController.Preferences current) {
-        this.jdbc = jdbc; this.userId = userId; this.conversationId = conversationId; this.current = current;
+    private boolean adjustsSavedPlan;
+    PlanTaskTools(JdbcTemplate jdbc, long userId, long conversationId, Long previewConversationId,
+                  Supplier<AiPlanController.Preferences> current) {
+        this.jdbc = jdbc; this.userId = userId; this.conversationId = conversationId;
+        this.previewConversationId = previewConversationId; this.current = current;
     }
     AiPlanController.Preferences proposal() { return proposal; }
+    boolean adjustsSavedPlan() { return proposal != null && adjustsSavedPlan; }
     private Draft read() {
         return jdbc.query("SELECT draft_json FROM ai_plan_drafts WHERE user_id=? AND conversation_id=?",
             (rs,n) -> JSON.readValue(rs.getString(1), Draft.class), userId, conversationId).stream()
             .findFirst().orElse(new Draft(null, null, null));
+    }
+    private Draft readCurrent() {
+        if (previewConversationId != null) {
+            // A preview opened from a lesson may belong to a different chat than the plan page.
+            return jdbc.query("""
+                SELECT draft_json FROM ai_plan_drafts
+                WHERE user_id=? AND conversation_id=? AND status='preview_pending'
+                """, (rs,n) -> JSON.readValue(rs.getString(1), Draft.class), userId, previewConversationId)
+                .stream().findFirst().orElse(null);
+        }
+        var settings = current.get();
+        return settings == null ? null : new Draft(settings.goal(), settings.level(), settings.schedule(), true);
     }
     private void save(Draft draft, String status) {
         jdbc.update("""
@@ -49,17 +73,23 @@ final class PlanTaskTools {
             for (var day : patch.schedule()) dates.put(day.date(), day);
             schedule = List.copyOf(dates.values());
         }
-        return new Draft(patch.goal() == null ? old.goal() : patch.goal(), patch.level() == null ? old.level() : patch.level(), schedule);
+        return new Draft(patch.goal() == null ? old.goal() : patch.goal(), patch.level() == null ? old.level() : patch.level(),
+            schedule, old.adjustsSavedPlan());
     }
     ToolCallback prepare() {
         return callback("prepare_learning_plan", "识别到创建或调整学习计划时先调用，即使没有参数也调用。收集学习内容和大概时间，将自然语言展开为具体日期、weekday和多个分钟级slots；保留工作日与周末等时间差异。无需用户提供准确钟点，模糊部分自行合理推断并说明。缺项最多追问一轮，下一次prepare自动补默认值；用户说直接安排时直接调用生成工具。schedule按日期合并，某天slots=[]表示取消当天学习。reset只用于用户明确新建计划，useCurrent只用于用户明确沿用已有计划。",
             PREPARE_SCHEMA, input -> {
                 var patch = JSON.readValue(input, Patch.class);
                 boolean alreadyAsked = !Boolean.TRUE.equals(patch.reset()) && jdbc.queryForObject("SELECT COUNT(*) FROM ai_plan_drafts WHERE user_id=? AND conversation_id=? AND status='needs_input'", Integer.class, userId, conversationId) > 0;
-                var draft = Boolean.TRUE.equals(patch.reset()) ? new Draft(null,null,null) : read();
-                if (Boolean.TRUE.equals(patch.useCurrent()) && current != null)
-                    draft = new Draft(current.goal(), current.level(), current.schedule());
+                var draft = Boolean.TRUE.equals(patch.reset()) ? new Draft(null,null,null)
+                    : Boolean.TRUE.equals(patch.useCurrent()) ? readCurrent() : read();
+                if (draft == null) {
+                    missingSource = previewConversationId == null ? "no_plan" : "no_preview";
+                    proposal = null;
+                    return JSON.writeValueAsString(Map.of("status", missingSource));
+                }
                 draft = merge(draft, patch);
+                missingSource = null;
                 if (alreadyAsked) draft = defaults(draft);
                 var result = inspect(draft);
                 save(draft, result.status()); proposal = null;
@@ -68,10 +98,12 @@ final class PlanTaskTools {
     }
     ToolCallback generate() {
         return callback("generate_learning_plan_preview", "条件足够或已追问一轮后调用，无需重复传参数。剩余缺项自动按全部课程、零基础、每天60分钟补齐；成功只生成待用户确认的预览，不保存正式计划。", "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}", input -> {
+            if (missingSource != null) return JSON.writeValueAsString(Map.of("status", missingSource));
             var draft = defaults(read());
             var value = new AiPlanController.Preferences(draft.goal(),draft.level(),0,List.of(),null,draft.schedule());
             if (!AiPlanController.valid(value)) throw new IllegalArgumentException("草稿参数无效");
             save(draft, "preview_pending"); proposal = value;
+            adjustsSavedPlan = Boolean.TRUE.equals(draft.adjustsSavedPlan());
             return JSON.writeValueAsString(new Result("preview_pending", draft, List.of()));
         });
     }
@@ -92,7 +124,7 @@ final class PlanTaskTools {
             schedule = List.copyOf(dates);
         }
         return new Draft(draft.goal() == null ? "all" : draft.goal(),
-            draft.level() == null ? "beginner" : draft.level(), schedule);
+            draft.level() == null ? "beginner" : draft.level(), schedule, draft.adjustsSavedPlan());
     }
     interface Operation { String run(String input); }
     private ToolCallback callback(String name, String description, String schema, Operation operation) {

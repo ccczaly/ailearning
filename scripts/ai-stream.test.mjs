@@ -108,6 +108,8 @@ test('backend error codes give specific actionable messages', () => {
   for (const [code, text] of [
     ['AI_BALANCE_INSUFFICIENT', /余额不足/], ['AI_CREDENTIALS_INVALID', /凭据不可用/],
     ['AI_CONVERSATION_SCOPE_MISMATCH', /其他课节/],
+    ['AI_PLAN_UNAVAILABLE', /学习计划读取失败/],
+    ['AI_TOOL_ARGUMENTS_INVALID', /工具参数/], ['AI_TOOL_LIMIT', /工具调用/],
     ['AI_RESPONSE_TOO_LONG', /长度限制/], ['AI_TIMEOUT', /超时/],
   ]) assert.match(ai.aiErrorText(new api.ApiError(502, code)), text);
 });
@@ -137,6 +139,19 @@ test('structured actions arrive separately from text in the done event', async (
   await ai.consumeAiStream(stream([encoder.encode(wire)]), { ...handlers, done(value) { actions = value; handlers.done(); } }, new AbortController().signal);
   assert.equal(output.text, '已完成 8 节');
   assert.deepEqual(actions, [action]);
+});
+
+test('done forwards plan proposals and only an explicit true marks a saved plan adjustment', async () => {
+  const proposals = [{ goal: 'agent', level: 'beginner', minutes: 0, days: [], schedule: [] }];
+  for (const [adjustsSavedPlan, expected] of [[undefined, false], [false, false], ['true', false], [true, true]]) {
+    const wire = 'event: done\ndata: ' + JSON.stringify({ status: 'COMPLETED', proposals, adjustsSavedPlan }) + '\n\n';
+    const { handlers } = callbacks();
+    let completion;
+    await ai.consumeAiStream(stream([encoder.encode(wire)]), {
+      ...handlers, done(...args) { completion = args; },
+    }, new AbortController().signal);
+    assert.deepEqual(completion, [[], proposals, expected]);
+  }
 });
 
 test('only supported actions with local course URLs are accepted', () => {

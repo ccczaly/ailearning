@@ -4,11 +4,11 @@ import { api, ApiError, clearCsrf, refreshCsrf } from './api';
 export type AiConversation = { id: number; title: string; sectionId: number | null; updatedAt: string };
 export type AiAction = { type: 'continue_learning' | 'review_course'; label: string; url: string };
 export type AiMessage = { id?: number; role: 'user' | 'assistant'; content: string; status: 'COMPLETED' | 'CANCELLED' | 'FAILED'; createdAt?: string; actions?: AiAction[] };
-export type ChatRequest = { message: string; sectionId?: number; conversationId?: number; planContext?: Preferences };
+export type ChatRequest = { message: string; sectionId?: number; conversationId?: number; previewConversationId?: number };
 type ChatCallbacks = {
   meta: (data: { conversationId: number; sectionId: number | null }) => void;
   delta: (text: string) => void;
-  done: (actions: AiAction[], proposals?: Preferences[]) => void;
+  done: (actions: AiAction[], proposals?: Preferences[], adjustsSavedPlan?: boolean) => void;
 };
 
 export function listConversations(sectionId?: number, signal?: AbortSignal) {
@@ -89,7 +89,8 @@ export async function consumeAiStream(body: ReadableStream<Uint8Array>, callback
     }
     if (event === 'done') {
       if (data.status !== 'COMPLETED') throw new ApiError(502, 'AI_PROTOCOL_ERROR');
-      completed = true; callbacks.done(parseAiActions(data.actions), Array.isArray(data.proposals) ? data.proposals : []);
+      completed = true;
+      callbacks.done(parseAiActions(data.actions), Array.isArray(data.proposals) ? data.proposals : [], data.adjustsSavedPlan === true);
     }
   });
   const abort = () => { void reader.cancel().catch(() => {}); };
@@ -149,8 +150,9 @@ export function aiErrorText(error: unknown): string {
     AI_PROVIDER_ERROR: 'AI 服务暂时不可用，请稍后手动重试。',
     AI_TIMEOUT: 'AI 回答等待超时，请稍后手动重试。',
     AI_PROGRESS_UNAVAILABLE: '学习进度暂时查询失败，请稍后重试；当前没有得到有效的进度结果。',
-    AI_TOOL_ARGUMENTS_INVALID: 'AI 生成的进度查询参数格式有误，请重新提问。',
-    AI_TOOL_LIMIT: '本次进度查询已达到次数限制，请重新提问。',
+    AI_PLAN_UNAVAILABLE: '学习计划读取失败，请稍后重试。',
+    AI_TOOL_ARGUMENTS_INVALID: 'AI 生成的工具参数格式有误，请重新提问。',
+    AI_TOOL_LIMIT: '本次工具调用已达到次数限制，请重新提问。',
     CSRF_INVALID: '页面验证已失效，请刷新页面后再提问。',
     CSRF_UNAVAILABLE: '无法完成页面验证，请刷新页面后再试。',
   };
